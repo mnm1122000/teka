@@ -2,7 +2,7 @@
 
 A drawing and guessing party game for people in the same room. Everyone uses their own phone. One phone hosts. Made by mnm.
 
-Planned address: https://mnm1122000.github.io/teka/ (not published yet)
+Play: https://mnm1122000.github.io/teka/
 
 ## Modes
 
