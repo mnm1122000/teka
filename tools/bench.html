@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>TEKA! test bench</title>
+<style>
+  body { margin: 0; background: #26363d; color: #fff; font: 15px/1.4 Andika, 'Trebuchet MS', sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 10px 14px; background: #23503f; position: sticky; top: 0; z-index: 5; }
+  header b.t { font-size: 20px; color: #ffd84f; } label { display: flex; gap: 6px; align-items: center; }
+  select, button { font: inherit; color: #1d2b33; background: #fff; border: 0; border-radius: 5px; padding: 7px 10px; }
+  main { display: flex; gap: 18px; padding: 14px; align-items: flex-start; flex-wrap: wrap; }
+  .slot { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .phone { width: 375px; height: 760px; border: 9px solid #0f181c; border-radius: 32px; overflow: hidden; }
+  iframe { width: 375px; height: 760px; border: 0; display: block; }
+  #players { display: flex; flex-wrap: wrap; gap: 14px; --s: .62; }
+  .mini { width: calc(375px * var(--s)); height: calc(760px * var(--s)); border-width: 6px; border-radius: 22px; } .mini iframe { transform: scale(var(--s)); transform-origin: 0 0; }
+</style></head><body>
+<header><b class="t">TEKA! test bench</b>
+  <label>Players <select id="n"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label>
+  <label><input type="checkbox" id="auto" checked> They play by themselves</label>
+  <label>Size <select id="size"><option value=".5">Small</option><option value=".62" selected>Medium</option><option value=".8">Large</option></select></label>
+  <button id="reset">Reset</button><span id="status">You are the host (big phone). Tap <b>Host a room</b> and the players join by themselves.</span></header>
+<main><div class="slot"><b>You (host)</b><div class="phone"><iframe id="host" src="../index.html?slot=bench_host" allow="autoplay; clipboard-write"></iframe></div></div><div id="players"></div></main>
+<script>
+const $ = (s) => document.querySelector(s);
+const NAMES = ['Aina', 'Bob', 'Chloe', 'Dina', 'Eiman'];
+let code = null; const mem = {};
+if (location.protocol === 'file:') $('#status').innerHTML = 'Open this page through a web address: run <code>node tools/serve.cjs 5193</code>, then http://localhost:5193/tools/bench.html';
+const T = (f) => { try { return f.contentWindow.__teka; } catch (_) { return null; } };
+setInterval(() => {
+  const h = T($('#host')); if (!h) return;
+  const c = h.App.mode === 'host' && h.App.view && h.App.code;
+  if (c && c !== code) {
+    code = c;
+    $('#players').innerHTML = Array.from({ length: Number($('#n').value) }, (_, i) => `<div class="slot"><b>${NAMES[i]}</b><div class="phone mini"><iframe allow="autoplay" src="../index.html?join=${c}&slot=bench_p${i}&auto=1&name=${NAMES[i]}&emoji=c${i + 1}"></iframe></div></div>`).join('');
+    $('#status').textContent = `Room ${c}. Pick a mode, then ring the bell.`;
+  }
+  if (!$('#auto').checked || !h.App.game) return;
+  for (const f of document.querySelectorAll('#players iframe')) {
+    const p = T(f); if (!p || !p.App.view) continue;
+    const id = p.App.me; p.think(h.App.game, id, Date.now(), mem[id] ||= {}, p.act, (l, ops) => p.localInk(l, id, ops));
+  }
+}, 200);
+$('#reset').onclick = () => { code = null; $('#players').innerHTML = ''; $('#host').src = $('#host').src; };
+$('#size').onchange = () => $('#players').style.setProperty('--s', $('#size').value);
+</script></body></html>
