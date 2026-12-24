@@ -1,7 +1,7 @@
 // TEKA! — app: networking, host loop, screens. The drawing itself lives in board.js, rules in engine.js.
 import { Game, MODES, SECS, ROUNDS, MAX_PLAYERS } from './engine.js?v=6';
 import { CAT_MS } from './words.js';
-import * as net from './net.js?v=6';
+import * as net from './net.js?v=7';
 import { sfx, vibrate } from './sfx.js?v=6';
 import { openCrop } from './crop.js?v=6';
 import { Ink, Board, CHALKS, SIZES, paintInks, toPicture, writeTitle } from './board.js';
@@ -323,8 +323,9 @@ const customList = () => App.custom.split(/[\n,]/).map((x) => x.trim()).filter(B
 async function clientJoin(code, preferredBroker = null) {
   App.mode = 'client'; App.code = code;
   go('connecting', { msg: `Looking for room ${code}…` });
-  const found = await net.findLobby(code, preferredBroker);
-  if (App.mode !== 'client') { found?.bus.close(); return; }
+  const attempt = App.attempt = (App.attempt || 0) + 1;
+  const found = await net.findLobby(code, preferredBroker, undefined, () => App.mode === 'client' && App.attempt === attempt);
+  if (App.mode !== 'client' || App.attempt !== attempt) { found?.bus.close(); return; } // cancelled, or searching again
   if (!found) { App.mode = null; go('home', { code }); toast('Room not found. Check the code.'); return; }
   App.bus = found.bus;
   let ident = store.get('id_' + code);

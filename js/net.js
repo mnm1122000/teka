@@ -74,6 +74,11 @@ const LAZY = /\/(ink|inkq)$/;
 // a photo to the other brokers only when it is new. (Sending every photo on every broker to every
 // phone flooded the public brokers when several people changed photos at once.)
 const HEAVY = /\/av\/(\+|[^/]+)$/;
+// Only the host sends these, so one arriving proves that the line really reaches the host.
+const FROM_HOST = /\/(hb|meta|fx|dn\/[^/]+)$/;
+
+// A relay we could not reach is tried again soon, then less and less often (a dead one must not keep the phone busy).
+const retryIn = (n) => Math.min(30000, 2000 * 2 ** n);
 
 function openClient(idx, timeoutMs) {
   // Relays sometimes leave one connection hanging, so after 1.8 s a second try runs beside the first; the faster one is kept.
@@ -117,6 +122,9 @@ export class Bus {
     this.multi = false;       // connected (or connecting) to several brokers
     this.closed = false;
     this.heard = new Map();   // idx -> when this line last brought us anything
+    this.up = new Map();      // idx -> when this line last (re)connected
+    this.live = new Map();    // idx -> when the host was last heard live on this line (gone when the line drops)
+    this.deaf = new Map();    // idx -> how many times in a row we re-dialled it without hearing the host
     this.status = null;
     this.onStatus = () => {};
     this.onLine = () => {};
@@ -131,7 +139,11 @@ export class Bus {
   adopt(c, idx) {
     if (this.closed) { try { c.end(true); } catch (_) {} return idx; }
     this.clients.set(idx, c); this.heard.set(idx, Date.now());
-    c.on('connect', () => this.heard.set(idx, Date.now()));
+    const opened = () => {
+      this.heard.set(idx, Date.now()); this.up.set(idx, Date.now()); this.live.delete(idx);
+      if (this.multi && !this.bridge) setTimeout(() => { if (!this.closed && !this.live.has(idx)) this.ask('meta'); }, 700); // make the host speak on it
+    };
+    c.on('connect', opened); c.on('close', () => this.live.delete(idx)); opened();
     if (!this.client) { this.client = c; this.brokerIdx = idx; }
     c.on('message', (t, payload, pkt) => this.onMessage(idx, t, payload, pkt));
     for (const ev of ['reconnect', 'offline', 'close', 'connect']) c.on(ev, () => this.emitStatus());
@@ -165,8 +177,8 @@ export class Bus {
   }
 
   // Host: connect to EVERY broker. Resolves as soon as one is up; the rest join in the
-  // background and brokers that failed are retried every 30 s.
-  connectAll(preferred = 0, timeoutMs = 8000) {
+  // background and brokers that failed are retried (see retryIn).
+  connectAll(preferred = 0, timeoutMs = 12000) {
     this.bridge = true; this.multi = true;
     const order = [preferred, ...BROKERS.map((_, i) => i).filter((i) => i !== preferred)];
     this.answerAsks(); this.watch(true);
@@ -174,14 +186,14 @@ export class Bus {
     return new Promise((resolve, reject) => {
       let first = false, last;
       const giveUp = setTimeout(() => { if (!first) { this.closed = true; reject(last || new Error('No broker reachable')); } }, 25000);
-      const tryOne = (idx) => {
+      const tryOne = (idx, n = 0) => {
         if (this.closed || this.clients.has(idx)) return;
         openClient(idx, timeoutMs).then((c) => {
           this.adopt(c, idx);
           if (!first) { first = true; clearTimeout(giveUp); resolve(idx); }
         }, (e) => {
           last = e;
-          if (!this.closed) setTimeout(() => tryOne(idx), first ? 30000 : 1500); // no line at all yet: keep trying
+          if (!this.closed) setTimeout(() => tryOne(idx, n + 1), first ? retryIn(n) : 1500); // no line at all yet: keep trying
         });
       };
       for (const idx of order) tryOne(idx);
@@ -208,36 +220,58 @@ export class Bus {
     let n = 0;
     this.beat = setInterval(() => {
       if (host && ++n % 2 === 0) this.publish('hb', { at: Date.now() }, { qos: 0 });
-      for (const [i, c] of this.clients) if (c.connected && Date.now() - (this.heard.get(i) || 0) > 30000) this.recut(i, c);
-    }, 5000);
+      const now = Date.now();
+      for (const [i, c] of this.clients) if (c.connected && (now - (this.heard.get(i) || 0) > 30000 || (!host && this.isDeaf(i, now)))) this.recut(i, c);
+    }, host ? 5000 : 2000);
+  }
+  // Some relays accept a line and then never deliver on it (half of emqx's did on 2026-12-25). Players notice
+  // that the host is missing on that line and dial again, which usually lands on a working part of the relay.
+  isDeaf(i, now) {
+    const at = this.live.get(i);
+    if (at) {
+      this.deaf.delete(i);
+      return now - at > 14000 && [...this.live.values()].some((t) => now - t < 5000); // the others still hear the host
+    }
+    const n = this.deaf.get(i) || 0;
+    if (now - (this.up.get(i) || now) < (n < 8 ? 5000 : 30000)) return false;
+    this.deaf.set(i, n + 1);
+    return true;
   }
   recut(i, c) { this.heard.set(i, Date.now()); try { c.stream.destroy(); } catch (_) {} }
-  // Nobody answers on any line: open them all again.
-  renew() { for (const [i, c] of this.clients) if (c.connected) this.recut(i, c); }
+  // Nobody answers: open the lines again, first those where the host was never heard. A line that just opened gets its chance.
+  renew() {
+    const on = [...this.clients].filter(([i, c]) => c.connected && Date.now() - (this.up.get(i) || 0) > 4000), mute = on.filter(([i]) => !this.live.has(i));
+    for (const [i, c] of mute.length ? mute : on) this.recut(i, c);
+  }
 
   ask(q) { this.publish('ask', { q, at: Date.now(), r: Math.random() }, { qos: 0 }); }
 
   // Player: after finding the table on one broker, also connect to all the others in the
-  // background (retrying every 30 s), so the game survives that broker going down.
-  joinRest(timeoutMs = 8000) {
+  // background (retrying, see retryIn), so the game survives that broker going down.
+  joinRest(timeoutMs = 12000) {
     this.multi = true; this.watch(false);
-    const tryOne = (idx) => {
+    const tryOne = (idx, n = 0) => {
       if (this.closed || this.clients.has(idx)) return;
-      openClient(idx, timeoutMs).then((c) => this.adopt(c, idx), () => { if (!this.closed) setTimeout(() => tryOne(idx), 30000); });
+      openClient(idx, timeoutMs).then((c) => this.adopt(c, idx), () => { if (!this.closed) setTimeout(() => tryOne(idx, n + 1), retryIn(n)); });
     };
     BROKERS.forEach((_, i) => tryOne(i));
   }
 
   onMessage(idx, t, payload, pkt) {
     this.heard.set(idx, Date.now());
+    const live = !(pkt && pkt.retain); // false = an old copy the relay had stored
+    if (live && FROM_HOST.test(t)) this.live.set(idx, Date.now());
     const str = payload && payload.length ? td.decode(payload) : '';
     if (this.multi) {
       const key = t + '\n' + str, now = Date.now(), s = this.seen.get(key);
       if (s && s.from) s.from.add(idx);
-      if (s && s.idx !== idx && now - s.t < 8000) return; // our own copy coming back from another broker
+      // Our own copy coming back from another broker. A sealed message has a one-time iv, so the very same one
+      // again is always a repeat, even from the same broker or from one that lags far behind: remember it longer.
+      const sealed = str.includes('"iv"'), keep = sealed ? 60000 : 8000;
+      if (s && now - s.t < keep && (sealed || s.idx !== idx)) return;
       const from = new Set([idx]);
-      this.seen.set(key, { idx, t: now, from });
-      if (this.seen.size > 400) for (const [k, v] of this.seen) if (now - v.t > 8000) this.seen.delete(k);
+      this.seen.set(key, { idx, t: now, keep, from });
+      if (this.seen.size > 400) for (const [k, v] of this.seen) if (now - v.t > (v.keep || 60000)) this.seen.delete(k);
       if (this.bridge && RELAY.test(t)) {
         const retain = !!(pkt && pkt.retain) || HEAVY.test(t); // photos are always retained (brokers clear the flag on live delivery)
         let copy = true;
@@ -249,15 +283,15 @@ export class Bus {
         else if (copy) for (const [i, c] of this.clients) if (i !== idx) c.publish(t, str, { qos: retain ? 1 : 0, retain });
       }
     }
-    this.dispatch(t, str);
+    this.dispatch(t, str, live);
   }
 
-  dispatch(t, str) {
+  dispatch(t, str, live = true) {
     let data = null;
     if (str) { try { data = JSON.parse(str); } catch (_) { return; } }
     for (const h of this.handlers) {
       const m = h.re.exec(t);
-      if (m) h.fn(data, m[1], t);
+      if (m) h.fn(data, m[1], t, live);
     }
   }
 
@@ -308,8 +342,11 @@ export class Bus {
 
 // Find which broker a lobby lives on: listen for its retained "meta" message and keep asking the host.
 // All brokers are searched at once; the first one holding the lobby wins. A broker that hangs, drops us or
-// stays silent is tried again on a new line until the time is up.
-export function findLobby(code, preferred = null, waitMs = 24000) {
+// stays silent is tried again on a new line until the time is up; the new line opens beside the silent one, so a
+// slow line still gets its chance. A stored "meta" only proves the relay remembers the room, so for a moment we
+// prefer a line on which the host itself answers.
+// `wanted` turning false (the player pressed Cancel) stops the search at once, so it can't slow the next one down.
+export function findLobby(code, preferred = null, waitMs = 24000, wanted = () => true) {
   const order = preferred != null && BROKERS[preferred] ? [preferred, ...BROKERS.map((_, i) => i).filter((i) => i !== preferred)] : BROKERS.map((_, i) => i);
   const until = Date.now() + waitMs;
   return new Promise((resolve) => {
@@ -317,7 +354,7 @@ export function findLobby(code, preferred = null, waitMs = 24000) {
     const live = new Set();
     const finish = (r) => {
       if (over) return;
-      over = true; clearTimeout(timer);
+      over = true; clearTimeout(timer); clearInterval(poll);
       for (const b of live) if (!r || b !== r.bus) b.close();
       if (r) {
         r.bus.joinRest();
@@ -326,21 +363,24 @@ export function findLobby(code, preferred = null, waitMs = 24000) {
       resolve(r);
     };
     const timer = setTimeout(() => finish(null), waitMs);
+    const poll = setInterval(() => { if (!wanted()) finish(null); }, 200);
     const search = (idx) => {
       if (over || Date.now() > until - 1000) return;
       const bus = new Bus(code), t0 = Date.now();
       live.add(bus);
-      let asking, seen = false; // later meta updates (e.g. the game starting) must not touch this bus again
+      let asking, more, seen = false, held = false; // later meta updates (e.g. the game starting) must not touch this bus again
       const again = () => {
         clearInterval(asking); live.delete(bus); bus.close();
-        setTimeout(() => search(idx), Date.now() - t0 < 2000 ? 4000 : 200);
+        if (!more) setTimeout(() => search(idx), Date.now() - t0 < 2000 ? 4000 : 200);
       };
-      bus.connectTo(idx, 6000).then(() => {
+      bus.connectTo(idx, 10000).then(() => {
         if (over) { bus.close(); return; }
-        const quiet = setTimeout(again, 5000);
+        const quiet = setTimeout(again, 7000);
+        more = setTimeout(() => { if (!seen) search(idx); }, 2500);
         asking = setInterval(() => { if (bus.closed) clearInterval(asking); else bus.ask('meta'); }, 900);
-        bus.subscribe('meta', (data) => {
+        bus.subscribe('meta', (data, _, __, fresh) => {
           if (seen || !data || !data.pub) return;
+          if (!fresh) { if (!held) { held = true; setTimeout(() => { if (!seen && !bus.closed) { seen = true; clearTimeout(quiet); clearInterval(asking); finish({ bus, meta: data }); } }, 3000); } return; }
           seen = true; clearTimeout(quiet); clearInterval(asking);
           if (!over) finish({ bus, meta: data });
         }).then(() => { if (!seen && !bus.closed) bus.ask('meta'); });
